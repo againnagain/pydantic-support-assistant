@@ -114,12 +114,11 @@ def test_static_library_extraction_keeps_distinct_messages_and_audits_repetition
     files = {
         "pydantic/types.py": """
 raise RuntimeError('module must not be executed')
-PydanticCustomError('code', 'first')
-PydanticCustomError('code', 'first')
-PydanticCustomError('code', f'second {name}')
+PydanticCustomError('bytes_type', 'first')
+PydanticCustomError('bytes_type', 'first')
+PydanticCustomError('bytes_type', f'second {name}')
 schema(custom_error_type='another', custom_error_message='third')
 PydanticCustomError(dynamic_code, 'unknown')
-PydanticCustomError('from_reference', 'already listed')
 """,
         "pydantic/v1/items.py": "PydanticCustomError('legacy', 'unrelated')",
         "tests/example.py": "PydanticCustomError('test', 'test')",
@@ -127,12 +126,14 @@ PydanticCustomError('from_reference', 'already listed')
     audit = []
 
     # Act
-    rows = list(library_errors(files, {"from_reference"}, audit))
+    rows = list(library_errors(files, audit=audit))
 
     # Assert
-    assert [row.error_code for row in rows] == ["code", "code", "another"]
+    assert [row.error_code for row in rows] == ["bytes_type", "bytes_type", "another"]
     assert [row.start for row in rows] == [3, 5, 6]
+    assert rows[0].text == "first"
     assert "second {name}" in rows[1].text
+    assert len(audit) == 1
     assert audit[0]["line"] == 4
     assert "#L3-L3" in audit[0]["detail"]
 
@@ -182,7 +183,7 @@ notes = ""
     not all((CACHE / f"{sha}.zip").is_file() for sha in REVISIONS.values()),
     reason="Requires the pinned source archives",
 )
-def test_pinned_error_sources_cover_known_non_registry_codes():
+def test_pinned_error_sources_keep_specialized_messages_for_documented_codes():
     v1, v2 = [get_sources(CACHE, sha, offline=True) for sha in REVISIONS.values()]
     reference = [
         section
@@ -193,15 +194,26 @@ def test_pinned_error_sources_cover_known_non_registry_codes():
     audit = []
 
     # Act
-    extra = list(library_errors(v2, {s.error_code for s in reference}, audit))
+    extra = list(library_errors(v2, audit=audit))
     legacy = {
         v: {row.error_code for row in legacy_errors(files, v)}
         for v, files in (("v1", v1), ("v2", v2))
     }
 
     # Assert
-    assert len({row.error_code for row in extra}) == 35
-    assert len(extra) + len(audit) == 52
+    codes = {row.error_code for row in extra}
+    documented = {s.error_code for s in reference}
+    assert codes & documented == {"bytes_type", "value_error"}
+    assert len(codes - documented) == 35
+    assert len(extra) == len({(row.error_code, row.text) for row in extra}) == 46
+    assert len(audit) == 11
+    assert {row.text for row in extra if row.error_code == "bytes_type"} == {
+        "Input must be bytes",
+        "Input must be valid bytes",
+    }
+    assert {row.text for row in extra if row.error_code == "value_error"} == {
+        "value is not a valid email address: {reason}",
+    }
     assert len({row.text for row in extra if row.error_code == "color_error"}) == 7
     for row in extra:
         lines = v2[row.path].splitlines()[row.start - 1 : row.end]

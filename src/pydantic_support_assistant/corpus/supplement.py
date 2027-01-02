@@ -121,8 +121,8 @@ def _custom_message(call):
     raise ValueError(f"Unknown message for {key.value} at line {call.lineno}")
 
 
-def library_errors(files, documented, audit=None):
-    """Index codes emitted by bundled validators outside the two Literal registries."""
+def library_errors(files, *, audit=None):
+    """Keep each distinct (code, message) from bundled validators, including known codes."""
     seen = {}
     for path, source in sorted(files.items()):
         if not path.startswith("pydantic/") or path.startswith("pydantic/v1/"):
@@ -135,7 +135,7 @@ def library_errors(files, documented, audit=None):
         calls = (n for n in ast.walk(tree) if isinstance(n, ast.Call))
         for call in sorted(calls, key=lambda n: n.lineno):
             pair = _custom_message(call)
-            if not pair or pair[0] in documented:
+            if pair is None:
                 continue
             code, message = pair
             if pair in seen:
@@ -310,6 +310,5 @@ def supplement(major, files, sections, audit=None):
         sections.extend(docstrings(files))
         sections.extend(conversions(files))
         v2_errors(files, sections)
-        documented = {s.error_code for s in sections if s.error_code}
-        sections.extend(library_errors(files, documented, audit))
+        sections.extend(library_errors(files, audit=audit))
     sections.extend(legacy_errors(files, major))
