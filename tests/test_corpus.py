@@ -1,6 +1,10 @@
+import json
+import sqlite3
+from contextlib import closing
 from zipfile import ZipFile
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
 from pydantic_support_assistant.corpus.markdown import Section, blocks, parse_page
@@ -11,6 +15,7 @@ from pydantic_support_assistant.corpus.passages import (
     split_text,
 )
 from pydantic_support_assistant.corpus.sources import get_sources
+from pydantic_support_assistant.corpus.storage import save_sqlite
 from pydantic_support_assistant.corpus.supplement import v1_errors
 
 
@@ -368,3 +373,61 @@ def test_reversed_example_sources_fail_before_publication():
     # Act and Assert
     with pytest.raises(ValueError, match="Example sources"):
         list(make_sections("v1", "1.0", "1" * 40, files, [section]))
+
+
+def test_versioned_ids_are_stable_and_sqlite_links_to_parents(tmp_path, tokenizer):
+    # Arrange
+    files = {"p.md": "## Heading\ntext"}
+    page = parse_page("p.md", files, [])
+    db = tmp_path / "corpus.sqlite"
+
+    # Act
+    sections = list(make_sections("v1", "1.0", "a" * 40, files, page))
+    repeat = list(make_sections("v1", "1.0", "a" * 40, files, page))
+    other = list(make_sections("v2", "2.0", "b" * 40, files, page))
+    passages = list(make_passages(sections, tokenizer))
+    save_sqlite(db, sections, passages)
+
+    # Assert
+    assert passages == list(make_passages(repeat, tokenizer))
+    assert sections[0]["section_id"] != other[0]["section_id"]
+    assert sections[0]["source_url"].endswith("/p.md?plain=1#L1-L2")
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT count(*) FROM passages").fetchone() == (1,)
+
+
+def test_sqlite_rejects_a_passage_with_a_missing_parent(tmp_path, tokenizer):
+    # Arrange
+    files = {"p.md": "Content"}
+    sections = list(make_sections("v2", "2.0", "a" * 40, files, parse_page("p.md", files, [])))
+    (passage,) = make_passages(sections, tokenizer)
+    passage["section_id"] = "missing"
+
+    # Act and Assert
+    with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+        save_sqlite(tmp_path / "corpus.sqlite", sections, [passage])
+
+
+def test_sqlite_keeps_example_links_per_passage_and_rejects_append(tmp_path, tokenizer):
+    # Arrange
+    files = {
+        "p.md": "{!.tmp_examples/a.md!}\n{!.tmp_examples/b.md!}",
+        "docs/examples/a.py": "print(1)",
+        "docs/examples/b.py": "word " * 505,
+    }
+    rows = list(make_sections("v1", "1.0", "a" * 40, files, parse_page("p.md", files, [])))
+    passages = list(make_passages(rows, tokenizer))
+    path = tmp_path / "corpus.sqlite"
+
+    # Act
+    save_sqlite(path, rows, passages)
+    with pytest.raises(FileExistsError):
+        save_sqlite(path, rows, passages)
+
+    # Assert
+    with closing(sqlite3.connect(path)) as conn:
+        links = conn.execute("SELECT example_urls FROM passages ORDER BY ordinal")
+        assert [json.loads(row[0]) for row in links] == [
+            [url] for url in rows[0]["example_urls"]
+        ]
