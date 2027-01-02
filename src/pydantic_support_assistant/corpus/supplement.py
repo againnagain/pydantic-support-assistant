@@ -98,7 +98,9 @@ def v2_errors(files, sections):
             if isinstance(n, (ast.Assign, ast.AnnAssign))
             and ast.unparse(n).startswith((key + " =", key + ":"))
         )
-        declared = set(ast.literal_eval(node.value.slice))
+        # A single Literal argument is a string in the AST, multiple arguments form a tuple.
+        values = ast.literal_eval(node.value.slice)
+        declared = {values} if isinstance(values, str) else set(values)
         found = {s.error_code for s in sections if s.error_code and s.heading.startswith(group)}
         if declared != found:
             raise ValueError(f"{key} differs from the corpus: {declared ^ found}")
