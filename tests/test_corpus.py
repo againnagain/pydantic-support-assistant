@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
+from pydantic_support_assistant.corpus.evaluation import resolve_questions
 from pydantic_support_assistant.corpus.markdown import Section, blocks, parse_page
 from pydantic_support_assistant.corpus.passages import (
     error_index,
@@ -15,7 +16,7 @@ from pydantic_support_assistant.corpus.passages import (
     split_text,
 )
 from pydantic_support_assistant.corpus.sources import get_sources
-from pydantic_support_assistant.corpus.storage import save_sqlite
+from pydantic_support_assistant.corpus.storage import save_jsonl, save_sqlite
 from pydantic_support_assistant.corpus.supplement import v1_errors
 
 
@@ -431,3 +432,56 @@ def test_sqlite_keeps_example_links_per_passage_and_rejects_append(tmp_path, tok
         assert [json.loads(row[0]) for row in links] == [
             [url] for url in rows[0]["example_urls"]
         ]
+
+
+def test_topic_cannot_leak_between_splits(tmp_path):
+    # Arrange
+    path = tmp_path / "questions.jsonl"
+    case = {
+        "topic": "input",
+        "version": None,
+        "actions": ["clarify"],
+        "criterion": "Ask for a minimal reproduction.",
+    }
+    save_jsonl(
+        path,
+        [
+            {**case, "id": "dev-01", "split": "dev", "query": "What's wrong?"},
+            {**case, "id": "test-01", "split": "test", "query": "What went wrong?"},
+        ],
+    )
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="topic leakage"):
+        resolve_questions(path, [])
+
+
+def test_unknown_version_is_not_filled_from_answer_key(tmp_path):
+    # Arrange
+    path = tmp_path / "questions.jsonl"
+    payload = {
+        "id": "test-01",
+        "split": "test",
+        "query": "int_parsing",
+        "topic": "parsing",
+        "version": None,
+        "actions": ["lookup_error"],
+        "error_code": "int_parsing",
+        "criterion": "Describe the invalid integer.",
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    section = {
+        "section_id": "s1",
+        "version": "v2",
+        "path": "p.md",
+        "line_start": 1,
+        "error_code": "int_parsing",
+    }
+
+    # Act
+    (case,) = resolve_questions(path, [section])
+
+    # Assert
+    assert case["version"] is None
+    assert case["evidence_versions"] == ["v2"]
+    assert case["section_ids"] == ["s1"]
