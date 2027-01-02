@@ -54,6 +54,74 @@ def test_examples_are_read_as_text_and_empty_containers_are_audited():
     assert audit[0]["line"] == 1
 
 
+def test_devtools_output_does_not_repeat_the_python_example():
+    # Arrange
+    path = "docs/usage/devtools.md"
+    source = "docs/examples/devtools_main.py"
+    files = {
+        path: (
+            "{!.tmp_examples/devtools_main.md!}\n\n"
+            "Will output in your terminal:\n\n"
+            "{!.tmp_examples/devtools_main.html!}"
+        ),
+        source: "debug(user)",
+    }
+    audit = []
+
+    # Act
+    (section,) = parse_page(path, files, audit)
+
+    # Assert
+    assert section.examples == (source,)
+    assert section.text.count("debug(user)") == 1
+    assert section.text.endswith("[Generated terminal output omitted.]")
+    assert [(event["kind"], event["line"]) for event in audit] == [("omitted_output", 5)]
+
+
+def test_unknown_generated_output_is_rejected_even_when_a_python_file_exists():
+    # Arrange
+    path = "docs/usage/models.md"
+    files = {path: "{!.tmp_examples/demo.html!}", "docs/examples/demo.py": "print(1)"}
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="Unresolved directive"):
+        parse_page(path, files, [])
+
+
+def test_v1_examples_only_include_the_lines_visible_in_the_documentation():
+    # Arrange
+    path = "docs/usage/models.md"
+    source = "docs/examples/demo.py"
+    files = {
+        path: "{!.tmp_examples/demo.md!}",
+        source: (
+            "setup()\n# ignore-above\n"
+            "if ready:\n    print('# ignore-below')\n"
+            "# ignore-below\ncleanup()\n"
+        ),
+    }
+
+    # Act
+    (section,) = parse_page(path, files, [])
+
+    # Assert
+    assert section.text == "```python\nif ready:\n    print('# ignore-below')\n```"
+    assert section.examples == (source,)
+
+
+def test_empty_visible_example_stops_the_build():
+    # Arrange
+    path = "docs/usage/models.md"
+    files = {
+        path: "{!.tmp_examples/demo.md!}",
+        "docs/examples/demo.py": "# ignore-below\ncleanup()",
+    }
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="demo.py"):
+        parse_page(path, files, [])
+
+
 # Arrange
 @pytest.mark.parametrize(
     "broken",

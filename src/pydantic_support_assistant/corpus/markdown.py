@@ -8,7 +8,7 @@ from textwrap import dedent
 
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 INLINE_CODE = re.compile(r"(`+)(.+?)\1")
-INCLUDE = re.compile(r"\{!\.tmp_examples/([\w-]+)\.(?:md|html)!\}")
+INCLUDE = re.compile(r"\{!\.tmp_examples/([\w-]+)\.md!\}")
 DIRECTIVE = re.compile(r"\{!|^\s*(?:\{\{|:::|--8<--|\{%|!!!|\?\?\?|=== |///)")
 # Tables and the MISSING docstring are imported from their actual definitions in supplement.py.
 # pydantic-settings lives in a different project. Keep only its local overview.
@@ -68,6 +68,16 @@ def clean_line(line: str) -> str:
     return re.sub(r"\0(\d+)\0", lambda m: spans[int(m[1])], unescape(line).strip())
 
 
+def visible_example(source: str) -> str:
+    """Apply the line markers from v1's docs/build/exec_examples.py without running it."""
+    lines = source.splitlines()
+    if "# ignore-above" in lines:
+        lines = lines[lines.index("# ignore-above") + 1 :]
+    if "# ignore-below" in lines:
+        lines = lines[: lines.index("# ignore-below")]
+    return "\n".join(lines).rstrip()
+
+
 def parse_page(path: str, files: dict[str, str], audit: list[dict]) -> list[Section]:
     lines = files[path].splitlines()
     title = PurePosixPath(path).stem.replace("_", " ").title()
@@ -125,10 +135,15 @@ def parse_page(path: str, files: dict[str, str], audit: list[dict]) -> list[Sect
                 error_code = anchor[1] if anchor else None
         elif match := INCLUDE.fullmatch(stripped):
             source = f"docs/examples/{match[1]}.py"
-            if not files.get(source, "").strip():
-                raise ValueError(f"Missing example {source} at {path}:{n}")
-            body.extend(["", "```python", files[source].rstrip(), "```", ""])
+            example = visible_example(files.get(source, ""))
+            if not example:
+                raise ValueError(f"Missing or empty example {source} at {path}:{n}")
+            body.extend(["", "```python", example, "```", ""])
             examples.append(source)
+        elif stripped == "{!.tmp_examples/devtools_main.html!}":
+            # The v1 site build generates this file by capturing stdout.
+            body.append("[Generated terminal output omitted.]")
+            record("omitted_output", n, stripped)
         elif stripped in GENERATED:
             skip_options = stripped.startswith(":::")
             kind = "external_project" if stripped == "{{ pydantic_settings }}" else "generated"
