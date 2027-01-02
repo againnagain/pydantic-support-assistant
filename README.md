@@ -26,6 +26,30 @@ arguments for two planned tools.
 Both tools accept an optional API version (`v1` or `v2`). Omitting it leaves
 the version unknown. The schemas reject unexpected arguments.
 
+## Build the support corpus
+
+Run from the repository root with Python 3.12 and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+The first build downloads two pinned Pydantic archives and a tokenizer.
+
+```sh
+uv sync --locked
+uv run --locked python -m pydantic_support_assistant.corpus
+```
+
+The builder writes 1,044 source sections, 1,285 search passages and 296
+versioned error entries to `data/dataset/`. It also validates 40 English
+[evaluation questions](eval/questions.jsonl) and keeps the answer keys
+separate from the search passages.
+
+Once the cache is populated, the following command rebuilds the dataset offline.
+
+```sh
+uv run --locked --offline python -m pydantic_support_assistant.corpus --offline
+```
+
+See the [dataset guide](docs/dataset.md) for coverage, citations, SQL
+examples and how to recover from an interrupted rebuild.
+
 ## Development
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then

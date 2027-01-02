@@ -1,19 +1,21 @@
 """Exercise both source-to-section paths with small offline archives in CI."""
 
+import json
 from hashlib import sha256
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
 
-from pydantic_support_assistant.corpus.markdown import parse_page
+from pydantic_support_assistant.corpus import sources
+from pydantic_support_assistant.corpus.__main__ import extract_sections, main
 from pydantic_support_assistant.corpus.sources import (
     REVISIONS,
     SOURCE_HASHES,
-    get_sources,
     markdown_paths,
 )
-from pydantic_support_assistant.corpus.supplement import supplement
+from pydantic_support_assistant.corpus.storage import save_jsonl
 
 
 def test_markdown_paths_selects_relevant_pages_in_stable_order():
@@ -40,17 +42,7 @@ def test_markdown_paths_selects_relevant_pages_in_stable_order():
     ]
 
 
-def extract_sections(cache, revision, major):
-    files = get_sources(cache, revision, offline=True)
-    pages = markdown_paths(files)
-    audit = []
-    sections = [s for page in pages for s in parse_page(page, files, audit)]
-    supplement(major, files, sections, audit)
-    return files, pages, sections
-
-
-def cache_archive(tmp_path, monkeypatch, files):
-    revision = "a" * 40
+def cache_archive(tmp_path, monkeypatch, files, revision="a" * 40):
     digest = sha256()
     with ZipFile(tmp_path / f"{revision}.zip", "w") as archive:
         archive.comment = revision.encode()
@@ -62,9 +54,10 @@ def cache_archive(tmp_path, monkeypatch, files):
     return revision
 
 
-def test_v1_build_includes_visible_examples_and_exception_definitions(tmp_path, monkeypatch):
-    # Arrange
-    files = {
+@pytest.fixture
+def v1_files():
+    return {
+        "LICENSE": "v1 license",
         "docs/usage/models.md": "## Fields\n{!.tmp_examples/model.md!}",
         "docs/examples/model.py": "print(user)\n# ignore-below\ncleanup()",
         "docs/build/schema_mapping.py": "table: list = []",
@@ -78,10 +71,16 @@ def test_v1_build_includes_visible_examples_and_exception_definitions(tmp_path, 
         ),
         "pydantic/networks.py": "host = host.encode('idna')",
     }
-    revision = cache_archive(tmp_path, monkeypatch, files)
+
+
+def test_v1_build_includes_visible_examples_and_exception_definitions(
+    tmp_path, monkeypatch, v1_files
+):
+    # Arrange
+    revision = cache_archive(tmp_path, monkeypatch, v1_files)
 
     # Act
-    _, _, sections = extract_sections(tmp_path, revision, "v1")
+    _, _, sections, _ = extract_sections(tmp_path, revision, "v1", offline=True)
 
     # Assert
     by_heading = {s.heading: s for s in sections}
@@ -91,9 +90,11 @@ def test_v1_build_includes_visible_examples_and_exception_definitions(tmp_path, 
     assert "Invalid integer." in error.text
 
 
-def test_v2_build_combines_reference_pages_with_config_and_validators(tmp_path, monkeypatch):
-    # Arrange
-    files = {
+@pytest.fixture
+def v2_files():
+    return {
+        "LICENSE": "v2 license",
+        "pydantic-core/LICENSE": "core license",
         "docs/errors/validation_errors.md": "## `bytes_type`\nInvalid bytes.",
         "docs/errors/usage_errors.md": "## Unknown {#unknown}\nUnknown annotation.",
         "docs/plugins/conversion_table.py": (
@@ -117,10 +118,16 @@ notes = ""
         ),
         "pydantic-core/src/errors/types.rs": 'Self::TimezoneOffset { .. } => "offset"',
     }
-    revision = cache_archive(tmp_path, monkeypatch, files)
+
+
+def test_v2_build_combines_reference_pages_with_config_and_validators(
+    tmp_path, monkeypatch, v2_files
+):
+    # Arrange
+    revision = cache_archive(tmp_path, monkeypatch, v2_files)
 
     # Act
-    _, _, sections = extract_sections(tmp_path, revision, "v2")
+    _, _, sections, _ = extract_sections(tmp_path, revision, "v2", offline=True)
 
     # Assert
     by_heading = {s.heading: s.text for s in sections}
@@ -136,6 +143,93 @@ notes = ""
     ]
 
 
+def cache_tokenizer(cache, monkeypatch):
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    path = cache / "bge-tokenizer.json"
+    tokenizer.save(str(path))
+    monkeypatch.setattr(sources, "TOKENIZER_HASH", sha256(path.read_bytes()).hexdigest())
+
+
+def test_cli_builds_both_releases_without_network_or_model_weights(
+    tmp_path, monkeypatch, v1_files, v2_files
+):
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    cache = Path("custom/raw")
+    cache.mkdir(parents=True)
+    cache_archive(cache, monkeypatch, v1_files, REVISIONS["1.10.27"])
+    cache_archive(cache, monkeypatch, v2_files, REVISIONS["2.14.4"])
+    cache_tokenizer(cache, monkeypatch)
+    catalog = Path("eval/questions.jsonl")
+    catalog.parent.mkdir()
+    question = {
+        "id": "dev-01",
+        "split": "dev",
+        "topic": "model",
+        "query": "How do I display my model?",
+        "version": None,
+        "actions": ["search_docs"],
+        "criterion": "Display the model.",
+        "evidence": ["docs/usage/models.md#L1"],
+        "passage_anchors": {"docs/usage/models.md#L1": ["print(user)"]},
+    }
+    save_jsonl(catalog, [question])
+    output = Path("custom/dataset")
+
+    # Act
+    main(["--offline", "--data-dir", "custom"])
+
+    # Assert
+    manifest = json.loads((output / "manifest.json").read_text("utf8"))
+    assert set(manifest["releases"]) == {"v1", "v2"}
+    assert (output / "corpus.sqlite").is_file()
+    assert (output / "LICENSE-pydantic-core.txt").read_text("utf8") == "core license"
+    resolved = json.loads((output / "dev.jsonl").read_text("utf8"))
+    assert resolved["version"] is None
+    assert resolved["evidence_versions"] == ["v1"]
+    assert len(resolved["passage_ids"]) == 1
+    passages = (output / "passages.jsonl").read_text("utf8")
+    assert question["query"] not in passages and question["criterion"] not in passages
+
+
+def test_cli_rejects_missing_offline_inputs_without_replacing_a_snapshot(tmp_path, capsys):
+    # Arrange
+    output = tmp_path / "dataset"
+    output.mkdir()
+    existing = output / "sections.jsonl"
+    existing.write_bytes(b"keep")
+
+    # Act
+    with pytest.raises(SystemExit) as exc:
+        main(["--offline", "--data-dir", str(tmp_path)])
+
+    # Assert
+    assert exc.value.code == 1
+    assert "Missing cached source" in capsys.readouterr().err
+    assert existing.read_bytes() == b"keep"
+
+
+def test_cli_identifies_broken_offline_archive(tmp_path, monkeypatch, capsys):
+    # Arrange
+    cache = tmp_path / "raw"
+    cache.mkdir()
+    cache_tokenizer(cache, monkeypatch)
+    archive = cache / f"{REVISIONS['1.10.27']}.zip"
+    archive.write_bytes(b"truncated")
+
+    # Act
+    with pytest.raises(SystemExit) as exc:
+        main(["--offline", "--data-dir", str(tmp_path)])
+
+    # Assert
+    assert exc.value.code == 1
+    message = capsys.readouterr().err
+    assert archive.name in message
+    assert "without --offline" in message
+    assert not (tmp_path / "dataset").exists()
+
+
 @pytest.mark.parametrize(
     ("release", "major", "page_count"), [("1.10.27", "v1", 14), ("2.14.4", "v2", 37)]
 )
@@ -147,7 +241,7 @@ def test_pinned_release_preserves_sources_and_key_sections(release, major, page_
         pytest.skip(f"Requires the pinned {release} source archive")
 
     # Act
-    files, pages, sections = extract_sections(cache, revision, major)
+    files, pages, sections, _ = extract_sections(cache, revision, major, offline=True)
 
     # Assert
     assert len(pages) == page_count
