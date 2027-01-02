@@ -1,6 +1,19 @@
+from pathlib import Path
+
 import pytest
 
-from pydantic_support_assistant.corpus.markdown import clean_line
+from pydantic_support_assistant.corpus.markdown import clean_line, parse_page
+from pydantic_support_assistant.corpus.sources import REVISIONS, get_sources
+from pydantic_support_assistant.corpus.supplement import (
+    conversions,
+    legacy_errors,
+    library_errors,
+    schema_mappings,
+    v1_errors,
+    v2_errors,
+)
+
+CACHE = Path("data/raw")
 
 
 # Arrange
@@ -31,3 +44,147 @@ def test_footnotes_and_text_inside_html_are_retained():
 
     # Assert
     assert lines == ["[^1]: Annotated as `Optional['int']`", ""]
+
+
+def test_v1_error_codes_use_the_inherited_category_and_declared_suffix():
+    # Arrange
+    files = {
+        "pydantic/errors.py": """
+class IntegerError(PydanticTypeError):
+    msg_template = 'not an integer'
+
+class PositiveError(IntegerError):
+    code = 'positive_number'
+    msg_template = 'must be positive'
+""",
+        "pydantic/error_wrappers.py": "def _get_exc_type(cls): pass",
+    }
+
+    # Act
+    codes = [section.error_code for section in v1_errors(files)]
+
+    # Assert
+    assert "type_error.integer" in codes
+    assert "type_error.positive_number" in codes
+
+
+def test_v2_registry_rejects_a_missing_validation_error():
+    # Arrange
+    page = "docs/errors/usage_errors.md"
+    files = {
+        page: "## First {#first}\nExample\n## Second {#second}\nExample",
+        "pydantic/errors.py": 'PydanticErrorCodes = Literal["first", "second"]',
+        "pydantic-core/python/pydantic_core/core_schema.py": (
+            'ErrorType = Literal["int_parsing", "timezone_offset"]'
+        ),
+        "pydantic-core/src/errors/types.rs": 'Self::TimezoneOffset { .. } => "offset"',
+    }
+    sections = parse_page(page, files, [])
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="ErrorType.*int_parsing"):
+        v2_errors(files, sections)
+
+
+def test_static_library_extraction_keeps_distinct_messages_and_audits_repetitions():
+    # Arrange
+    files = {
+        "pydantic/types.py": """
+raise RuntimeError('module must not be executed')
+PydanticCustomError('code', 'first')
+PydanticCustomError('code', 'first')
+PydanticCustomError('code', f'second {name}')
+schema(custom_error_type='another', custom_error_message='third')
+PydanticCustomError(dynamic_code, 'unknown')
+PydanticCustomError('from_reference', 'already listed')
+""",
+        "pydantic/v1/items.py": "PydanticCustomError('legacy', 'unrelated')",
+        "tests/example.py": "PydanticCustomError('test', 'test')",
+    }
+    audit = []
+
+    # Act
+    rows = list(library_errors(files, {"from_reference"}, audit))
+
+    # Assert
+    assert [row.error_code for row in rows] == ["code", "code", "another"]
+    assert [row.start for row in rows] == [3, 5, 6]
+    assert "second {name}" in rows[1].text
+    assert audit[0]["line"] == 4
+    assert "#L3-L3" in audit[0]["detail"]
+
+
+def test_never_valid_is_not_labeled_as_a_lax_conversion():
+    # Arrange
+    path = "docs/plugins/conversion_table.py"
+    rows = """table_rows: list = [
+        Row(callable, '-', json_input=True, condition='Never valid.'),
+        Row(str, bytes, python_input=True),
+    ]"""
+
+    # Act
+    rejected, allowed = conversions({path: rows})
+
+    # Assert
+    assert "Never valid" in rejected.text and "lax" not in rejected.text
+    assert "Python, lax" in allowed.text
+
+
+def test_schema_mappings_separate_keywords_from_json_types_and_flag_stale_rows():
+    # Arrange
+    path = "docs/plugins/schema_mappings.toml"
+    source = """
+[ConstrainedInt]
+py_type = "ConstrainedInt"
+[Union]
+py_type = "Union"
+json_type = "anyOf"
+additional = ""
+defined_in = "JSON Schema Validation"
+notes = ""
+"""
+    audit = []
+
+    # Act
+    (row,) = schema_mappings({path: source}, "v2", audit)
+
+    # Assert
+    assert row.start == 4
+    assert "keyword anyOf" in row.text
+    assert audit[0]["detail"] == "ConstrainedInt"
+
+
+# Arrange
+@pytest.mark.skipif(
+    not all((CACHE / f"{sha}.zip").is_file() for sha in REVISIONS.values()),
+    reason="Requires the pinned source archives",
+)
+def test_pinned_error_sources_cover_known_non_registry_codes():
+    v1, v2 = [get_sources(CACHE, sha, offline=True) for sha in REVISIONS.values()]
+    reference = [
+        section
+        for group in ("usage", "validation")
+        for section in parse_page(f"docs/errors/{group}_errors.md", v2, [])
+    ]
+    v2_errors(v2, reference)
+    audit = []
+
+    # Act
+    extra = list(library_errors(v2, {s.error_code for s in reference}, audit))
+    legacy = {
+        v: {row.error_code for row in legacy_errors(files, v)}
+        for v, files in (("v1", v1), ("v2", v2))
+    }
+
+    # Assert
+    assert len({row.error_code for row in extra}) == 35
+    assert len(extra) + len(audit) == 52
+    assert len({row.text for row in extra if row.error_code == "color_error"}) == 7
+    for row in extra:
+        lines = v2[row.path].splitlines()[row.start - 1 : row.end]
+        assert row.error_code in "\n".join(lines)
+    assert {"value_error.jsondecode", "value_error.unicodedecode"} <= legacy["v1"] & legacy[
+        "v2"
+    ]
+    assert {"value_error.unicode", "value_error.unicodeencode"} <= legacy["v1"]
+    assert "type_error" in legacy["v2"]
