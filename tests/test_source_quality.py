@@ -6,6 +6,7 @@ from pydantic_support_assistant.corpus.markdown import clean_line, parse_page
 from pydantic_support_assistant.corpus.sources import REVISIONS, get_sources
 from pydantic_support_assistant.corpus.supplement import (
     conversions,
+    docstrings,
     legacy_errors,
     library_errors,
     schema_mappings,
@@ -44,6 +45,28 @@ def test_footnotes_and_text_inside_html_are_retained():
 
     # Assert
     assert lines == ["[^1]: Annotated as `Optional['int']`", ""]
+
+
+def test_config_example_uses_the_same_fence_rules_as_markdown():
+    # Arrange
+    files = {
+        "pydantic/config.py": '''
+class ConfigDict:
+    extra: str
+    """
+    ```python {test="skip" requires="3.12"}
+    print("extra")
+    ```
+    """
+''',
+        "pydantic-core/python/pydantic_core/__init__.py": "",
+    }
+
+    # Act
+    (section,) = docstrings(files)
+
+    # Assert
+    assert section.text == 'Requires Python 3.12.\n\n```python\nprint("extra")\n```'
 
 
 def test_v1_error_codes_use_the_inherited_category_and_declared_suffix():

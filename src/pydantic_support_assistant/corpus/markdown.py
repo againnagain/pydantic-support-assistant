@@ -120,7 +120,7 @@ def parse_page(path: str, files: dict[str, str], audit: list[dict]) -> list[Sect
         skip_options = False
         if match := FENCE.match(line):
             fence = match[1]
-            body.append(re.sub(r"\s*\{.*\}\s*$", "", line))
+            body.append(line)
         elif match := re.match(r"^(#{1,6})\s+(.+)$", line):
             flush(n - 1)
             start = n
@@ -161,8 +161,19 @@ def parse_page(path: str, files: dict[str, str], audit: list[dict]) -> list[Sect
     return parts
 
 
+def _fence_caption(options: str) -> str:
+    """Keep reader-facing attributes together, excluding build flags like lint and test."""
+    attrs = dict(re.findall(r'(\w+)="([^"]*)"', options))
+    lines = []
+    if title := attrs.get("title"):
+        lines.append(title)
+    if version := attrs.get("requires"):
+        lines.append(f"Requires Python {version}.")
+    return "\n".join(lines)
+
+
 def blocks(text: str):
-    """Yield intact code examples and paragraphs, ignoring blank lines inside a fence."""
+    """Yield paragraphs, captions and intact examples from Markdown or docstrings."""
     lines, fence = [], ""
     for line in text.splitlines():
         if fence:
@@ -173,6 +184,10 @@ def blocks(text: str):
         elif match := FENCE.match(line):
             if lines:
                 yield "\n".join(lines)
+            if options := re.search(r"\s*\{(.*)\}\s*$", line):
+                if caption := _fence_caption(options[1]):
+                    yield caption
+                line = line[: options.start()]
             fence, lines = match[1], [line]
         elif line.strip():
             lines.append(line)

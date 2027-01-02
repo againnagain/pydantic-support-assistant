@@ -33,6 +33,32 @@ More text."""
     assert child.error_code == parent.error_code == "undefined-annotation"
 
 
+def test_code_caption_preserves_python_version_and_title_without_build_flags():
+    # Arrange
+    path = "docs/concepts/forward_annotations.md"
+    page = """## Cyclic imports
+    ```python {title="a.py" requires="3.15" test="skip" lint="skip"}
+    lazy from .b import B
+
+    # Keep {test="skip"} inside the example
+    ```
+    ```python {title="Second module"}
+    from .a import A
+    ```"""
+
+    # Act
+    (section,) = parse_page(path, {path: page}, [])
+
+    # Assert
+    assert (section.start, section.end) == (1, 9)
+    assert section.text == (
+        "a.py\nRequires Python 3.15.\n\n"
+        "```python\nlazy from .b import B\n\n"
+        '# Keep {test="skip"} inside the example\n```\n\n'
+        "Second module\n\n```python\nfrom .a import A\n```"
+    )
+
+
 def test_examples_are_read_as_text_and_empty_containers_are_audited():
     # Arrange
     path = "docs/usage/models.md"
