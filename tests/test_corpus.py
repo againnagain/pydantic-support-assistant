@@ -1,9 +1,17 @@
 from zipfile import ZipFile
 
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
-from pydantic_support_assistant.corpus.markdown import parse_page
+from pydantic_support_assistant.corpus.markdown import Section, blocks, parse_page
+from pydantic_support_assistant.corpus.passages import (
+    error_index,
+    make_passages,
+    make_sections,
+    split_text,
+)
 from pydantic_support_assistant.corpus.sources import get_sources
+from pydantic_support_assistant.corpus.supplement import v1_errors
 
 
 def test_markdown_preserves_code_hierarchy_and_source_lines():
@@ -179,3 +187,184 @@ def test_offline_mode_does_not_try_to_download(tmp_path):
     # Act and Assert
     with pytest.raises(FileNotFoundError, match="Missing cached source"):
         get_sources(tmp_path, "absent", offline=True)
+
+
+@pytest.fixture
+def tokenizer():
+    # No network access or pretrained vocabulary is necessary to test the budget.
+    tok = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    return tok
+
+
+def test_token_budget_includes_heading_and_preserves_long_examples(tokenizer):
+    # Arrange
+    title = "Pydantic v2 | Fields"
+    lines = [f"x{i} = {i}" for i in range(20)]
+    example = "```python\n" + "\n".join(lines) + "\n```"
+
+    # Act
+    parts = list(split_text(title, example, tokenizer, budget=19))
+
+    # Assert
+    assert len(parts) > 1
+    assert all(partial for _, partial in parts)
+    assert all(len(tokenizer.encode(title + "\n\n" + p).ids) <= 19 for p, _ in parts)
+    assert [line for p, _ in parts for line in p.splitlines()[1:-1]] == lines
+    assert all(len(list(blocks(p))) == 1 for p, _ in parts)
+
+
+def test_example_moves_with_its_intro_when_it_fits(tokenizer):
+    # Arrange
+    intro = "For example:"
+    example = "```python\nx = 1\n```"
+    body = "word " * 20 + "\n\n" + intro + "\n\n" + example
+
+    # Act
+    parts = list(split_text("Title", body, tokenizer, budget=25))
+
+    # Assert
+    assert parts[-1] == (intro + "\n\n" + example, False)
+
+
+def test_token_budget_counts_special_tokens_at_the_boundary(tokenizer):
+    # Arrange
+    tokenizer.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)]
+    )
+
+    # Act
+    parts = list(split_text("Title", "one two\nthree", tokenizer, budget=5))
+
+    # Assert
+    assert parts == [("one two", False), ("three", False)]
+    assert len(tokenizer.encode("Title\n\none two").ids) == 5
+
+
+def test_citations_match_the_visible_part_of_an_included_example(tokenizer):
+    # Arrange
+    page, source = "docs/usage/models.md", "docs/examples/model.py"
+    files = {
+        page: "## Model\n{!.tmp_examples/model.md!}",
+        source: "setup()\n# ignore-above\nprint(user)\n# ignore-below\ncleanup()",
+    }
+    parts = parse_page(page, files, [])
+
+    # Act
+    sections = list(make_sections("v1", "1.10.27", "a" * 40, files, parts))
+    (passage,) = make_passages(sections, tokenizer)
+
+    # Assert
+    assert passage["example_urls"] == [
+        f"https://github.com/pydantic/pydantic/blob/{'a' * 40}/{source}"
+    ]
+    assert "print(user)" in passage["text"]
+    assert "setup()" not in passage["text"] and "cleanup()" not in passage["text"]
+
+
+def test_different_exceptions_can_share_one_code():
+    # Arrange
+    files = {
+        "pydantic/errors.py": """
+class UrlError(PydanticValueError):
+    code = 'url'
+
+class HostError(UrlError):
+    code = 'url.host'
+    msg_template = 'bad host'
+
+class TldError(UrlError):
+    code = 'url.host'
+    msg_template = 'bad top level domain'
+""",
+        "pydantic/error_wrappers.py": "def _get_exc_type(cls): pass",
+    }
+
+    # Act
+    sections = list(make_sections("v1", "1.0", "a" * 40, files, v1_errors(files)))
+    index = error_index(sections)
+
+    # Assert
+    entry = next(row for row in index if row["code"] == "value_error.url.host")
+    assert len(set(entry["section_ids"])) == 2
+
+
+def test_invalid_range_has_no_citation():
+    # Arrange
+    item = Section("test.md", "Title", 1, 20, "Content")
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="line range"):
+        list(make_sections("v2", "2.0", "b" * 40, {"test.md": "Content"}, [item]))
+
+
+def test_each_piece_of_a_large_table_keeps_the_column_names(tokenizer):
+    # Arrange
+    header = "| Source | Target |\n| :--- | ---: |"
+    rows = [f"| old{i} | new{i} |" for i in range(8)]
+    table = header + "\n" + "\n".join(rows)
+
+    # Act
+    pieces = list(split_text("Migration", table, tokenizer, budget=23))
+
+    # Assert
+    assert len(pieces) > 1
+    assert all(body.startswith(header) and not partial for body, partial in pieces)
+    assert [row for body, _ in pieces for row in body.splitlines()[2:]] == rows
+    assert all(len(tokenizer.encode("Migration\n\n" + body).ids) <= 23 for body, _ in pieces)
+
+
+def test_code_lead_is_removed_before_splitting_a_wide_line(tokenizer):
+    # Arrange
+    code = "```python\none two three four five six seven\nnext line\n```"
+    text = "Intro:\n\n" + code
+
+    # Act
+    pieces = list(split_text("Title", text, tokenizer, budget=10))
+
+    # Assert
+    assert [body for body, partial in pieces if partial] == [
+        "```python\none two three four five six seven\n```",
+        "```python\nnext line\n```",
+    ]
+
+
+def test_oversized_later_line_never_escapes_the_budget(tokenizer):
+    # Arrange
+    code = "```python\nx = 1\n" + "word " * 40 + "\n```"
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="Single line"):
+        list(split_text("Title", code, tokenizer, budget=20))
+
+
+def test_passages_cite_only_the_included_examples(tokenizer):
+    # Arrange
+    page, first, second = "p.md", "docs/examples/first.py", "docs/examples/second.py"
+    files = {
+        page: "First:\n{!.tmp_examples/first.md!}\n```bash\npython demo.py\n```\n"
+        "Second:\n{!.tmp_examples/second.md!}",
+        first: "print(1)",
+        second: "\n".join(f"x{i} = {i}" for i in range(360)),
+    }
+    parents = list(make_sections("v1", "1.0", "a" * 40, files, parse_page(page, files, [])))
+
+    # Act
+    first_part, *others = make_passages(parents, tokenizer)
+
+    # Assert
+    first_url, second_url = parents[0]["example_urls"]
+    assert first_part["example_urls"] == [first_url]
+    assert len(others) > 1
+    assert all(p["example_urls"] == [second_url] and p["partial_code"] for p in others)
+    assert all(first_url not in p["example_urls"] for p in others)
+
+
+def test_reversed_example_sources_fail_before_publication():
+    # Arrange
+    section = Section("p.md", "Title", 1, 1, "```python\nprint(1)\n```", examples=("other.py",))
+    files = {"p.md": "Title", "other.py": "print(2)"}
+
+    # Act and Assert
+    with pytest.raises(ValueError, match="Example sources"):
+        list(make_sections("v1", "1.0", "1" * 40, files, [section]))
